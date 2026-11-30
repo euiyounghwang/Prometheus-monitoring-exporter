@@ -1,0 +1,12 @@
+{
+    "Local_Dev1 (localhost:9201)": {
+        "url": "http://localhost:9201",
+        "username": "test1",
+        "password": "test1"
+    },
+    "Local_Dev2 (localhost:9202)": {
+        "url": "http://localhost:9202",
+        "username": "test2",
+        "password": "test2"
+    }
+}
