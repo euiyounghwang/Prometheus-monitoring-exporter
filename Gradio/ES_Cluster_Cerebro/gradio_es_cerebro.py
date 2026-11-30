@@ -6,9 +6,15 @@ import json
 import os
 import gradio as gr
 import requests
+import dotenv
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+''' pip install python-dotenv'''
+# load_dotenv() # will search for .env file in local folder and load variables 
+# Reload the variables from your .env file, overriding existing ones
+dotenv.load_dotenv(".env", override=True)
 
 PRESETS_FILE = os.path.dirname(os.path.abspath(__file__)) + "/es_clusters.json"
 
