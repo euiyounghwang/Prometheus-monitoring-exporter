@@ -785,7 +785,9 @@ if __name__ == "__main__":
     ''' pip install gradio elasticsearch pandas pyyaml '''
     ''' offline install library on window to linux'''
     ''' ldd --version on Linux'''
-    ''' pip download --platform manylinux2014_x86_64  --only-binary=:all: --no-binary=:none: pillow==11.1.0 --python-version 3.9 '''
+    ''' pip download --platform manylinux2014_x86_64  --only-binary=:all: --no-binary=:none: -r requirements.txt --python-version 3.9 -d ./Gradio/ES_Cluster_Cerebro/offline_packages'''
+    ''' pip download --platform manylinux2014_x86_64  --only-binary=:all: --no-binary=:none: pillow==11.1.0 --python-version 3.9 -d ./Gradio/ES_Cluster_Cerebro/offline_packages'''
     ''' pip install ./pillow....whl --no-deps  '''
+    ''' pip install --no-index --find-links=./offline_packages -r requirements.txt'''
     demo.launch(server_name="0.0.0.0", server_port=7860)
     # demo.launch(auth = (os.getenv('GRADIO_USER'),os.getenv('GRADIO_PASSWORD')), server_name="0.0.0.0", server_port=7860)
