@@ -160,6 +160,17 @@ def build_cerebro_light_html(health, nodes, allocs, indices, shards, filter_text
         except Exception:
             return ""
 
+    total_docs, shown_indices_count = 0, 0
+    for idx in indices:
+        idx_name = idx.get("index", "")
+        if hide_system and idx_name.startswith("."):
+            continue
+        if filter_text and filter_text.strip().lower() not in idx_name.lower():
+            continue
+        
+        shown_indices_count += 1
+        total_docs += int(idx.get("docs.count", "0"))
+
     html_parts = [
         f"""
         <style>
@@ -201,6 +212,14 @@ def build_cerebro_light_html(health, nodes, allocs, indices, shards, filter_text
                     Relocating: <strong>{health.get('relocating_shards', 0)}</strong> &nbsp;|&nbsp;
                     Initializing: <strong>{health.get('initializing_shards', 0)}</strong> &nbsp;|&nbsp;
                     Unassigned: <strong>{health.get('unassigned_shards', 0)}</strong>
+                </div>
+            </div>
+            <div class="cbl-banner">
+                <div>
+                    <strong>Total Docs: {int(total_docs):,}</strong>
+                </div>
+                <div>
+                    ES Indices: <strong>{int(shown_indices_count):,}</strong> &nbsp;|&nbsp;
                 </div>
             </div>
             <div class="cbl-legend">
