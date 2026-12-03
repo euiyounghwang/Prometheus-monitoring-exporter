@@ -1,5 +1,6 @@
 #!/bin/sh
-KAFKA_METRICS_EXPORT_PATH=/home/devuser/monitoring/custom_export
+# ES_EXPORT_PATH=/home/devuser/monitoring/custom_export
+ES_EXPORT_PATH=/c/Users/euiyoung.hwang/Git_Workspace/Prometheus-monitoring-exporter
 SERVICE_NAME=es-service-cerebro-service
 
 SCRIPTDIR="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
@@ -13,11 +14,14 @@ echo "Running Path .. $SCRIPTDIR"
 
 VENV=".venv"
 
+echo "Running ES_EXPORT_PATH .. $ES_EXPORT_PATH/$VENV/"
+
+
 # Python 3.11.7 with Window
-if [ -d "$VENV/bin" ]; then
-    source $VENV/bin/activate
+if [ -d "$ES_EXPORT_PATH/$VENV/bin" ]; then
+    source $ES_EXPORT_PATH/$VENV/bin/activate
 else
-    source $VENV/Scripts/activate
+    source $ES_EXPORT_PATH/$VENV/Scripts/activate
 fi
 
 
