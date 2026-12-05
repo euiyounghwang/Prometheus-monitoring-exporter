@@ -338,7 +338,7 @@ with gr.Blocks(title="Kibana Dev Tools Clone", theme=gr.themes.Soft(), css=CUSTO
                     label="Response Output",
                     language="json",
                     lines=24,
-                    wrap_lines=True,
+                    # wrap_lines=True,
                     container=False,
                     elem_id="dev_tools_output"
                 )

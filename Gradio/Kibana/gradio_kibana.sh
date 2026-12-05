@@ -1,11 +1,27 @@
 #!/bin/sh
+
+# 1. 현재 실행 중인 스크립트가 위치한 디렉터리 (예: .../Prometheus-monitoring-exporter/Gradio/Kibana)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 2. 한 단계 상위 디렉터리 (예: .../Prometheus-monitoring-exporter/Gradio)
+PARENT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# 3. 두 단계 상위 디렉터리 = 프로젝트 루트 (예: .../Prometheus-monitoring-exporter)
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+echo "스크립트 위치: $SCRIPT_DIR"
+echo "1단계 상위: $PARENT_DIR"
+echo "프로젝트 루트: $PROJECT_ROOT"
+
+ES_EXPORT_PATH=$PROJECT_ROOT
 # ES_EXPORT_PATH=/home/devuser/monitoring/custom_export
-ES_EXPORT_PATH=/c/Users/euiyoung.hwang/Git_Workspace/Prometheus-monitoring-exporter
+# ES_EXPORT_PATH=/c/Users/euiyoung.hwang/Git_Workspace/Prometheus-monitoring-exporter
 SERVICE_NAME=es-service-kibana-service
 
 SCRIPTDIR="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 
 process_name='/home/devuser/monitoring/custom_export/gradio_kibana.py'
+# process_name='$ES_EXPORT_PATH
 
 SCRIPTDIR="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd $SCRIPTDIR
