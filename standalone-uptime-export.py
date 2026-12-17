@@ -227,7 +227,7 @@ class Prometheus_Service_Export:
 
                         ''' ------------------------------------------------------------------'''
                         ''' GET search request, latency from ES'''
-                        if self.service_json.get("env").lower() in ['new-dev']:
+                        if self.service_json.get("env").lower() in ['new-dev','new-smoke','smoke']:
                             if prev_query < 0 and prev_time_ms < 0:
                                 # print('\n\n\n\n*****************')
                                 # print(f"Reseting...")
