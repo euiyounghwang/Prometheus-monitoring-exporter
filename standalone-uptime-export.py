@@ -86,6 +86,9 @@ class Util:
 ''' Create exporter'''
 uptime_export_usage_gauge_g = Gauge("uptime_elapsed_response_time_metrics", 'Response time (seconds)', ["server_job", "env", "service_name", "url", "status_code"])
 uptime_service_health_gauge_g = Gauge("uptime_service_health_metrics", 'Service health check (1: Green, 2: Yellow, 3 : Red)', ["server_job", "env", "service_name"])
+
+es_search_request_gauge_g = Gauge("uptime_es_search_request_metrics", 'Response time (seconds)', ["server_job", "env"])
+es_search_latency_gauge_g = Gauge("uptime_es_search_latency_metrics", 'Response time (seconds)', ["server_job", "env"])
 cpu_gauge_g = Gauge("uptime_cpu_usage_metrics", 'Elasticsearch CPU Usage', ["server_job", "env", "service_name"])
 jvm_gauge_g = Gauge("uptime_jvm_usage_metrics", 'Elasticsearch JVM Usage', ["server_job", "env", "service_name"])
 gc_count_young_gauge_g = Gauge("uptime_gc_count_young_usage_metrics", 'Elasticsearch GC Count Young', ["server_job", "env", "service_name"])
@@ -151,7 +154,25 @@ class Prometheus_Service_Export:
 	# // free -g
 	# // df -kH /apps
     def service_uptime(self, interval):
+
+        def get_search_counters(es):
+            # X-Pack 노드 모니터링과 동일한 nodes.stats의 indices.search 메트릭 조회
+            stats = es.nodes.stats(metric="indices", index_metric="search")
+            total_query = 0
+            total_time_ms = 0
+
+            for node_data in stats["nodes"].values():
+                search_stats = node_data["indices"]["search"]
+                total_query += search_stats["query_total"]
+                total_time_ms += search_stats["query_time_in_millis"]
+
+            return total_query, total_time_ms
+            
+
         logging.info(f"service_json loading : {json.dumps(self.service_json, indent=2)}")
+
+        prev_query, prev_time_ms, prev_ts = -1, -1, -1
+
         ''' es gc'''
         gc_young_count, gc_old_count, gc_young_time, gc_old_time = 0, 0, 0, 0
         for service_json in self.service_json.get("service"):
@@ -204,28 +225,63 @@ class Prometheus_Service_Export:
                         response_time = EndTime - StartTime
                         # logging.info(f"[{service_json.get('service_client')}][{service_url} Request completed in {response_time:.4f} seconds")
 
+                        ''' ------------------------------------------------------------------'''
+                        ''' GET search request, latency from ES'''
+                        if self.service_json.get("env").lower() in ['new-dev']:
+                            if prev_query < 0 and prev_time_ms < 0:
+                                # print('\n\n\n\n*****************')
+                                # print(f"Reseting...")
+                                prev_query, prev_time_ms = get_search_counters(es_client)
+                                prev_ts = time.perf_counter()
+
+                            time.sleep(2)
+                            curr_query, curr_time_ms = get_search_counters(es_client)
+                            curr_ts = time.perf_counter()
+                                        
+                            dt = curr_ts - prev_ts
+                            delta_query = curr_query - prev_query
+                            delta_time_ms = curr_time_ms - prev_time_ms
+                                        
+                            # 초당 요청 수 (QPS) 및 구간 평균 지연 시간 (ms) 계산
+                            rate = delta_query / dt if dt > 0 else 0.0
+                            latency = (delta_time_ms / delta_query) if delta_query > 0 else 0.0
+                                        
+                            now_str = datetime.datetime.now().strftime("%H:%M:%S")
+                            # print('\n\n\n\n*****************')
+                            # print(prev_query, prev_time_ms, prev_ts, curr_query, curr_time_ms, curr_ts)
+                            # print(f"[{now_str}] Search Rate: {rate:.2f} /s | Search Latency: {latency:.2f} ms")
+                            # print('*****************\n\n\n\n')
+
+                            es_search_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{rate:.3f}")
+                            es_search_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{latency:.3f}")
+                                        
+                            prev_query, prev_time_ms, prev_ts = curr_query, curr_time_ms, curr_ts
+                        ''' ------------------------------------------------------------------'''
+                       
+
+                        ''' GET CPU/JVM via ES data nodes'''
                         for node_name in node_stats.get("nodes").keys():
                             logging.info(f"node name : {node_stats.get('nodes').get(node_name).get('name')}")
 
-                            if node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_total') > 0:
-                                response_time = (float(node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_time_in_millis'))  
-                                                    / (node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_total')))
-                            # convert to seconds
-                            response_time = float(response_time/1000.0)
+                            # if node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_total') > 0:
+                            #     response_time = (float(node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_time_in_millis'))  
+                            #                         / (node_stats.get('nodes').get(node_name).get('indices').get('search').get('query_total')))
+                            # # convert to seconds
+                            # response_time = float(response_time/1000.0)
 
-                            logging.info(f"[{service_json.get('service_client')}][{service_url} Request completed in {response_time:.4f} seconds")
+                            # logging.info(f"[{service_json.get('service_client')}][{service_url} Request completed in {response_time:.4f} seconds")
 
-                            ''' response time'''
-                            # lock.acquire()
-                            uptime_export_usage_gauge_g.labels(
-                                server_job=socket.gethostname(), 
-                                env=self.service_json.get("env"), 
-                                service_name="{}_{}".format(self.service_json.get("env"), node_stats.get('nodes').get(node_name).get('name')), 
-                                url=service_url,
-                                # status_code=str(resp.status_code)
-                                status_code=str(status_code)
-                                )\
-                            .set(response_time)
+                            # ''' response time'''
+                            # # lock.acquire()
+                            # uptime_export_usage_gauge_g.labels(
+                            #     server_job=socket.gethostname(), 
+                            #     env=self.service_json.get("env"), 
+                            #     service_name="{}_{}".format(self.service_json.get("env"), node_stats.get('nodes').get(node_name).get('name')), 
+                            #     url=service_url,
+                            #     # status_code=str(resp.status_code)
+                            #     status_code=str(status_code)
+                            #     )\
+                            # .set(response_time)
 
                             cpu_gauge_g.labels(
                                 server_job=socket.gethostname(), 
@@ -428,7 +484,10 @@ def work(interval, config_each_json):
 
     while True:
         try:
-            ''' Performing'''
+            ''' Performing to collect the metrics via ES & HTTP'''
+            generated_exporter.service_uptime(interval)
+
+            ''' Performing to collect ES search request, latency'''
             generated_exporter.service_uptime(interval)
 
         except (KeyboardInterrupt, SystemExit):
