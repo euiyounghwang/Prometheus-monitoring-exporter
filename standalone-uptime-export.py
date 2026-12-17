@@ -157,7 +157,7 @@ class Prometheus_Service_Export:
 
         def get_search_counters(es):
             # X-Pack 노드 모니터링과 동일한 nodes.stats의 indices.search 메트릭 조회
-            stats = es.nodes.stats(metric="indices", index_metric="search")
+            stats = es.nodes.stats(metric="indices", index_metric="search", level="indices")
             total_query = 0
             total_time_ms = 0
 
@@ -166,6 +166,42 @@ class Prometheus_Service_Export:
                 total_query += search_stats["query_total"]
                 total_time_ms += search_stats["query_time_in_millis"]
 
+            """
+            # 2. 내부 시스템 인덱스(.*)를 제외하고 샤드 단위 search 통계 조회
+            shard_stats = es.indices.stats(
+                index="*,-.*",  # 일반 인덱스만 포함, 내부 시스템 인덱스(.*) 제외
+                expand_wildcards="open",
+                metric="search",
+                level="shards",  # 샤드별 할당된 node ID를 얻기 위해 필수
+            )
+
+            # 3. 노드 ID별로 순수 사용자 쿼리 수 및 소요 시간 합산
+            node_search_metrics = defaultdict(lambda: {"query_total": 0, "query_time_in_millis": 0})
+
+            for index_data in shard_stats.get("indices", {}).values():
+                for shard_list in index_data.get("shards", {}).values():
+                    for shard in shard_list:
+                        node_id = shard.get("routing", {}).get("node")
+                        if node_id:  # 노드에 정상 할당된 샤드만 집계
+                            search = shard.get("search", {})
+                            node_search_metrics[node_id]["query_total"] += search.get("query_total", 0)
+                            node_search_metrics[node_id]["query_time_in_millis"] += search.get("query_time_in_millis", 0)
+
+            # 4. 노드 정보와 순수 검색 통계 결합 출력
+            for node_id, node_data in node_stats.get("nodes", {}).items():
+                # node_name = node_data["name"]
+                # jvm_heap = node_data["jvm"]["mem"]["heap_used_percent"]
+                
+                pure_search = node_search_metrics[node_id]
+                total_query = pure_search["query_total"]
+                total_time_ms = pure_search["query_time_in_millis"]
+
+                # # print(
+                # #     f"노드 [{node_name}] | JVM Heap: {jvm_heap}% | "
+                # #     f"순수 query_total: {total_query} | 순수 query_time_in_millis: {total_time_ms}"
+                # )
+            """
+                
             return total_query, total_time_ms
             
 
@@ -227,7 +263,7 @@ class Prometheus_Service_Export:
 
                         ''' ------------------------------------------------------------------'''
                         ''' GET search request, latency from ES'''
-                        if self.service_json.get("env").lower() in ['new-dev','new-smoke','smoke']:
+                        if self.service_json.get("env").lower() in os.getenv("es_search_request_envs",[]):
                             if prev_query < 0 and prev_time_ms < 0:
                                 # print('\n\n\n\n*****************')
                                 # print(f"Reseting...")
@@ -241,6 +277,8 @@ class Prometheus_Service_Export:
                             dt = curr_ts - prev_ts
                             delta_query = curr_query - prev_query
                             delta_time_ms = curr_time_ms - prev_time_ms
+                            # delta_query = max(0, curr_query - prev_query)
+                            # delta_time_ms = max(0, curr_time_ms - prev_time_ms)
                                         
                             # 초당 요청 수 (QPS) 및 구간 평균 지연 시간 (ms) 계산
                             rate = delta_query / dt if dt > 0 else 0.0

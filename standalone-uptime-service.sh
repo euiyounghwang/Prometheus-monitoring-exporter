@@ -43,6 +43,7 @@ else
 fi
 
 export es_index_name=".kibana"
+export es_search_request_envs="new-dev"
 
 # See how we were called.
 case "$1" in
