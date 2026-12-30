@@ -337,8 +337,8 @@ class Prometheus_Service_Export:
                                 # es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env"), node=node_name).set(f"{avg_latency_ms:.2f}")
                             
                             ''' Average Indexing rate (divide by the number of nodes)'''
-                            es_indexing_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_docs_per_sec/3.0:.2f}")
-                            es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms/3.0:.2f}")
+                            es_indexing_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_docs_per_sec:.2f}")
+                            es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms/len(curr):.2f}")
                         ''' ------------------------------------------------------------------'''
 
                         ''' GET CPU/JVM via ES data nodes'''
