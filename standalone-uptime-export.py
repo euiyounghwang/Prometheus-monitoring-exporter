@@ -89,6 +89,10 @@ uptime_service_health_gauge_g = Gauge("uptime_service_health_metrics", 'Service 
 
 es_search_request_gauge_g = Gauge("uptime_es_search_request_metrics", 'Response time (seconds)', ["server_job", "env"])
 es_search_latency_gauge_g = Gauge("uptime_es_search_latency_metrics", 'Response time (seconds)', ["server_job", "env"])
+es_indexing_request_gauge_g = Gauge("uptime_es_indexing_request_metrics", 'Response time (seconds)', ["server_job", "env"])
+es_indexing_latency_gauge_g = Gauge("uptime_es_indexing_latency_metrics", 'Response time (seconds)', ["server_job", "env"])
+# es_indexing_request_gauge_g = Gauge("uptime_es_indexing_request_metrics", 'Response time (seconds)', ["server_job", "env", "node"])
+# es_indexing_latency_gauge_g = Gauge("uptime_es_indexing_latency_metrics", 'Response time (seconds)', ["server_job", "env", "node"])
 cpu_gauge_g = Gauge("uptime_cpu_usage_metrics", 'Elasticsearch CPU Usage', ["server_job", "env", "service_name"])
 jvm_gauge_g = Gauge("uptime_jvm_usage_metrics", 'Elasticsearch JVM Usage', ["server_job", "env", "service_name"])
 gc_count_young_gauge_g = Gauge("uptime_gc_count_young_usage_metrics", 'Elasticsearch GC Count Young', ["server_job", "env", "service_name"])
@@ -156,6 +160,7 @@ class Prometheus_Service_Export:
     def service_uptime(self, interval):
 
         def get_search_counters(es):
+            ''' this fun to monitor overall search throughput and latency for ES cluster'''
             # X-Pack 노드 모니터링과 동일한 nodes.stats의 indices.search 메트릭 조회
             stats = es.nodes.stats(metric="indices", index_metric="search", level="indices")
             total_query = 0
@@ -203,8 +208,21 @@ class Prometheus_Service_Export:
             """
                 
             return total_query, total_time_ms
-            
 
+        def get_node_indexing_stats(es):
+            stats = es.nodes.stats(metric="indices")
+            results = {}
+                        
+            for node_id, node_data in stats.get("nodes", {}).items():
+                indexing = node_data.get("indices", {}).get("indexing", {})
+                results[node_data["name"]] = {
+                                "index_total": indexing.get("index_total", 0),
+                                "index_time_in_millis": indexing.get("index_time_in_millis", 0),
+                                "index_current": indexing.get("index_current", 0),
+                }
+                
+            return results
+        
         logging.info(f"service_json loading : {json.dumps(self.service_json, indent=2)}")
 
         prev_query, prev_time_ms, prev_ts = -1, -1, -1
@@ -295,7 +313,33 @@ class Prometheus_Service_Export:
                                         
                             prev_query, prev_time_ms, prev_ts = curr_query, curr_time_ms, curr_ts
                         ''' ------------------------------------------------------------------'''
-                       
+
+                        ''' ------------------------------------------------------------------'''
+                        ''' GET Indexing rate per sec, latency from ES'''
+                        if self.service_json.get("env").lower() in os.getenv("es_indexing_request_envs",[]):
+                            prev = get_node_indexing_stats(es_client)
+                            time.sleep(5)
+                            curr = get_node_indexing_stats(es_client)
+
+                            total_docs_per_sec, total_avg_latency_ms = 0, 0
+                            for node_name, metrics in curr.items():
+                                delta_docs = metrics["index_total"] - prev[node_name]["index_total"]
+                                delta_time_ms = metrics["index_time_in_millis"] - prev[node_name]["index_time_in_millis"]
+                                            
+                                docs_per_sec = delta_docs / 5.0
+                                avg_latency_ms = (delta_time_ms / delta_docs) if delta_docs > 0 else 0.0
+
+                                total_docs_per_sec += docs_per_sec
+                                total_avg_latency_ms += avg_latency_ms
+                            
+                                # print(f"\n\n\n\n\n***[{node_name}] Rate: {docs_per_sec:.2f} docs/s | Avg Latency: {avg_latency_ms:.2f} ms")
+                                # es_indexing_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env"), node=node_name).set(f"{docs_per_sec:.2f}")
+                                # es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env"), node=node_name).set(f"{avg_latency_ms:.2f}")
+                            
+                            ''' Average Indexing rate (divide by the number of nodes)'''
+                            es_indexing_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_docs_per_sec/3.0:.2f}")
+                            es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms/3.0:.2f}")
+                        ''' ------------------------------------------------------------------'''
 
                         ''' GET CPU/JVM via ES data nodes'''
                         for node_name in node_stats.get("nodes").keys():
@@ -393,6 +437,8 @@ class Prometheus_Service_Export:
                             service_name="{}_{}".format(self.service_json.get("env"), node_stats.get('nodes').get(node_name).get('name'))
                             )\
                             .set(service_health_value)
+
+                        es_client.close()
                             
                         break
    
@@ -523,8 +569,6 @@ def work(interval, config_each_json):
     while True:
         try:
             ''' Performing to collect the metrics via ES & HTTP'''
-            generated_exporter.service_uptime(interval)
-
             ''' Performing to collect ES search request, latency'''
             generated_exporter.service_uptime(interval)
 
