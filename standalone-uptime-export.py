@@ -226,7 +226,8 @@ class Prometheus_Service_Export:
         logging.info(f"service_json loading : {json.dumps(self.service_json, indent=2)}")
 
         prev_query, prev_time_ms, prev_ts = -1, -1, -1
-
+        prev = None
+        
         ''' es gc'''
         gc_young_count, gc_old_count, gc_young_time, gc_old_time = 0, 0, 0, 0
         for service_json in self.service_json.get("service"):
@@ -288,7 +289,7 @@ class Prometheus_Service_Export:
                                 prev_query, prev_time_ms = get_search_counters(es_client)
                                 prev_ts = time.perf_counter()
 
-                            time.sleep(2)
+                            time.sleep(interval)
                             curr_query, curr_time_ms = get_search_counters(es_client)
                             curr_ts = time.perf_counter()
                                         
@@ -311,22 +312,28 @@ class Prometheus_Service_Export:
                             es_search_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{rate:.3f}")
                             es_search_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{latency:.3f}")
                                         
-                            prev_query, prev_time_ms, prev_ts = curr_query, curr_time_ms, curr_ts
+                            # prev_query, prev_time_ms, prev_ts = curr_query, curr_time_ms, curr_ts
                         ''' ------------------------------------------------------------------'''
 
                         ''' ------------------------------------------------------------------'''
                         ''' GET Indexing rate per sec, latency from ES'''
                         if self.service_json.get("env").lower() in os.getenv("es_indexing_request_envs",[]):
-                            prev = get_node_indexing_stats(es_client)
-                            time.sleep(5)
+                            if prev is None:
+                                prev = get_node_indexing_stats(es_client)
+                                prev_idx_ts = time.perf_counter()
+                            
+                            time.sleep(interval)
                             curr = get_node_indexing_stats(es_client)
+                            curr_idx_ts = time.perf_counter()
+                            dt = curr_idx_ts - prev_idx_ts
 
                             total_docs_per_sec, total_avg_latency_ms = 0, 0
                             for node_name, metrics in curr.items():
                                 delta_docs = metrics["index_total"] - prev[node_name]["index_total"]
                                 delta_time_ms = metrics["index_time_in_millis"] - prev[node_name]["index_time_in_millis"]
                                             
-                                docs_per_sec = delta_docs / 5.0
+                                # docs_per_sec = delta_docs / 10.0
+                                docs_per_sec = delta_docs / dt if dt > 0 else 0.0
                                 avg_latency_ms = (delta_time_ms / delta_docs) if delta_docs > 0 else 0.0
 
                                 total_docs_per_sec += docs_per_sec
@@ -338,7 +345,10 @@ class Prometheus_Service_Export:
                             
                             ''' Average Indexing rate (divide by the number of nodes)'''
                             es_indexing_request_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_docs_per_sec:.2f}")
-                            es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms/len(curr):.2f}")
+                            # es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms/len(curr):.2f}")
+                            es_indexing_latency_gauge_g.labels(server_job=socket.gethostname(), env=self.service_json.get("env")).set(f"{total_avg_latency_ms:.2f}")
+
+                            # prev, prev_idx_ts = curr, curr_idx_ts
                         ''' ------------------------------------------------------------------'''
 
                         ''' GET CPU/JVM via ES data nodes'''
@@ -586,7 +596,7 @@ if __name__ == '__main__':
     '''
     parser = argparse.ArgumentParser(description="Script that might allow us to get the response time fromm the service on prometheus exporter")
     parser.add_argument('--port', dest='port', default=5001, help='Expose Port')
-    parser.add_argument('--interval', dest='interval', default=30, help='Thread Interval')
+    parser.add_argument('--interval', dest='interval', default=15, help='Thread Interval')
     args = parser.parse_args()
     
     if args.port:
