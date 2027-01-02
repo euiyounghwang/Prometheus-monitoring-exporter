@@ -40,3 +40,4 @@ Vagrant/.vagrant/machines/minikube/docker/id
 standalone-es-cronjob-config.json
 Gradio/ES_Cluster_Cerebro/offline_packages/
 .rabbitmq_venv/
+rabbitmq/rmq_broker.db
