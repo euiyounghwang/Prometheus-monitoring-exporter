@@ -27,7 +27,8 @@ fi
 # nohup $SCRIPTDIR/service-start.sh &> /dev/null &
 
 # uvicorn rabbitmq.main:app --reload --port 9000
-gunicorn -k uvicorn.workers.UvicornWorker rabbitmq.main:app --bind 0.0.0.0:9000 --workers 1
+# gunicorn -k uvicorn.workers.UvicornWorker rabbitmq.main_inmemory:app --bind 0.0.0.0:9000 --workers 4
+gunicorn -k uvicorn.workers.UvicornWorker rabbitmq.main:app --bind 0.0.0.0:9000 --workers 4
 # gunicorn -k uvicorn.workers.UvicornWorker main:app --bind 0.0.0.0:9000 --workers 4 --timemot 120
 # python -m uvicorn main:app --reload --host=0.0.0.0 --port=9000 --workers 1
 # poetry run uvicorn main:app --reload --host=0.0.0.0 --port=9000 --workers 4
