@@ -54,5 +54,5 @@ def handle_message(msg: Dict):
 
 
 if __name__ == "__main__":
-    consumer = RabbitMQConsumer(base_url="http://localhost:9000", poll_interval=1.0)
+    consumer = RabbitMQConsumer(base_url="http://localhost:000", poll_interval=1.0)
     consumer.start_consuming(queue_name="order.queue", callback=handle_message)

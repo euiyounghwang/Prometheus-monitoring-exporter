@@ -6,13 +6,14 @@ import uuid
 from contextlib import contextmanager
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Standalone Python RabbitMQ Server (Multi-Worker Safe)")
 
 DB_PATH = os.getenv("RMQ_DB_PATH", "./rabbitmq/rmq_broker.db")
+CONSUMER_TTL_SEC = float(os.getenv("RMQ_CONSUMER_TTL", "5.0"))
 
 
 # ==========================================
@@ -77,6 +78,14 @@ class SharedSQLiteRabbitMQ:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(queue, seq)")
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS consumer_heartbeats (
+                    queue TEXT NOT NULL,
+                    consumer_id TEXT NOT NULL,
+                    last_seen REAL NOT NULL,
+                    PRIMARY KEY (queue, consumer_id)
+                )
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS stats (
                     key TEXT PRIMARY KEY,
                     val INTEGER NOT NULL DEFAULT 0
@@ -105,6 +114,30 @@ class SharedSQLiteRabbitMQ:
                     "INSERT OR IGNORE INTO bindings (exchange, queue, routing_key) VALUES ('', ?, ?)",
                     (q_name, q_name),
                 )
+
+    def _cleanup_stale_consumers(self, conn, now: float):
+        cutoff = now - CONSUMER_TTL_SEC
+        conn.execute("DELETE FROM consumer_heartbeats WHERE last_seen < ?", (cutoff,))
+
+    def record_consumer_activity(self, queue: str, consumer_id: str):
+        now = time.time()
+        with self._tx() as conn:
+            self._cleanup_stale_consumers(conn, now)
+            conn.execute(
+                """
+                INSERT INTO consumer_heartbeats (queue, consumer_id, last_seen)
+                VALUES (?, ?, ?)
+                ON CONFLICT(queue, consumer_id) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (queue, consumer_id, now),
+            )
+
+    def remove_consumer(self, queue: str, consumer_id: str):
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM consumer_heartbeats WHERE queue = ? AND consumer_id = ?",
+                (queue, consumer_id),
+            )
 
     def declare_exchange(self, name: str, ex_type: str = "direct"):
         if ex_type not in ("direct", "topic", "fanout"):
@@ -140,6 +173,7 @@ class SharedSQLiteRabbitMQ:
                 raise KeyError("존재하지 않는 큐입니다.")
             conn.execute("DELETE FROM bindings WHERE queue = ?", (name,))
             conn.execute("DELETE FROM messages WHERE queue = ?", (name,))
+            conn.execute("DELETE FROM consumer_heartbeats WHERE queue = ?", (name,))
 
     def purge_queue(self, name: str):
         with self._tx() as conn:
@@ -210,10 +244,28 @@ class SharedSQLiteRabbitMQ:
             conn.execute("UPDATE stats SET val = val + 1 WHERE key = 'published'")
             return len(target_queues)
 
-    def get_messages(self, queue: str, count: int = 5, requeue: bool = True) -> List[Dict]:
+    def get_messages(
+        self,
+        queue: str,
+        count: int = 5,
+        requeue: bool = True,
+        consumer_id: Optional[str] = None,
+    ) -> List[Dict]:
+        now = time.time()
         with self._tx() as conn:
             if not conn.execute("SELECT 1 FROM queues WHERE name = ?", (queue,)).fetchone():
                 raise KeyError("존재하지 않는 큐입니다.")
+
+            if consumer_id:
+                self._cleanup_stale_consumers(conn, now)
+                conn.execute(
+                    """
+                    INSERT INTO consumer_heartbeats (queue, consumer_id, last_seen)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(queue, consumer_id) DO UPDATE SET last_seen = excluded.last_seen
+                    """,
+                    (queue, consumer_id, now),
+                )
 
             rows = conn.execute(
                 """
@@ -246,21 +298,25 @@ class SharedSQLiteRabbitMQ:
             ]
 
     def get_overview(self) -> Dict:
+        now = time.time()
         with self._tx() as conn:
+            self._cleanup_stale_consumers(conn, now)
             q_cnt = conn.execute("SELECT COUNT(*) FROM queues").fetchone()[0]
             ex_cnt = conn.execute("SELECT COUNT(*) FROM exchanges").fetchone()[0]
             b_cnt = conn.execute("SELECT COUNT(*) FROM bindings").fetchone()[0]
             msg_cnt = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            cons_cnt = conn.execute("SELECT COUNT(*) FROM consumer_heartbeats").fetchone()[0]
             stat_rows = conn.execute("SELECT key, val FROM stats").fetchall()
             stats = {r["key"]: r["val"] for r in stat_rows}
 
             return {
                 "cluster_name": f"python-shared-rmq (PID:{os.getpid()})",
-                "version": "Python-RMQ-Server 2.0 (SQLite WAL)",
+                "version": "Python-RMQ-Server 2.1 (SQLite WAL)",
                 "object_totals": {
                     "queues": q_cnt,
                     "exchanges": ex_cnt,
                     "bindings": b_cnt,
+                    "consumers": cons_cnt,
                 },
                 "queue_totals": {
                     "messages": msg_cnt,
@@ -287,12 +343,17 @@ class SharedSQLiteRabbitMQ:
             ]
 
     def list_queues(self) -> List[Dict]:
+        now = time.time()
         with self._tx() as conn:
+            self._cleanup_stale_consumers(conn, now)
             rows = conn.execute("""
-                SELECT q.name, q.state, q.durable, q.consumers, COUNT(m.seq) AS msg_count
+                SELECT
+                    q.name,
+                    q.state,
+                    q.durable,
+                    (SELECT COUNT(*) FROM messages m WHERE m.queue = q.name) AS msg_count,
+                    (SELECT COUNT(*) FROM consumer_heartbeats c WHERE c.queue = q.name) AS consumer_count
                 FROM queues q
-                LEFT JOIN messages m ON q.name = m.queue
-                GROUP BY q.name, q.state, q.durable, q.consumers
             """).fetchall()
             return [
                 {
@@ -302,7 +363,7 @@ class SharedSQLiteRabbitMQ:
                     "messages_ready": r["msg_count"],
                     "messages_unacknowledged": 0,
                     "messages": r["msg_count"],
-                    "consumers": r["consumers"],
+                    "consumers": r["consumer_count"],
                 }
                 for r in rows
             ]
@@ -334,6 +395,11 @@ class PublishReq(BaseModel):
     exchange: str = ""
     routing_key: str
     payload: str
+
+
+class ConsumerHeartbeatReq(BaseModel):
+    queue: str
+    consumer_id: str
 
 
 @app.get("/api/overview")
@@ -408,15 +474,43 @@ def publish_message(req: PublishReq):
 
 
 @app.post("/api/queues/{queue_name}/get")
-def get_messages(queue_name: str, count: int = 5, requeue: bool = True):
+def get_messages(
+    queue_name: str,
+    request: Request,
+    count: int = 5,
+    requeue: bool = True,
+    consumer_id: Optional[str] = None,
+):
+    """
+    consumer-v2.py처럼 폴링하는 워커를 자동 감지해 Consumer 수를 집계합니다.
+    - consumer_id 쿼리 파라미터나 X-Consumer-ID 헤더가 있으면 해당 ID로 추적
+    - 없으면 requeue=False 호출 시 클라이언트 IP 기반으로 자동 추적 (대시보드 수동 클릭 제외)
+    """
+    cid = consumer_id or request.headers.get("X-Consumer-ID")
+    if not cid and not requeue and request.headers.get("X-Dashboard-UI") != "1":
+        client_host = request.client.host if request.client else "unknown"
+        cid = f"worker-{client_host}"
+
     try:
-        return broker.get_messages(queue_name, count=count, requeue=requeue)
+        return broker.get_messages(queue_name, count=count, requeue=requeue, consumer_id=cid)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 
+@app.post("/api/consumers/heartbeat")
+def consumer_heartbeat(req: ConsumerHeartbeatReq):
+    broker.record_consumer_activity(req.queue, req.consumer_id)
+    return {"status": "ok"}
+
+
+@app.delete("/api/consumers/{queue_name}/{consumer_id}")
+def unregister_consumer(queue_name: str, consumer_id: str):
+    broker.remove_consumer(queue_name, consumer_id)
+    return {"status": "unregistered"}
+
+
 # ==========================================
-# 3. 내장 웹 대시보드 UI (5초 자동 갱신)
+# 3. 내장 웹 대시보드 UI (5초 자동 갱신 + Consumer 수 표시)
 # ==========================================
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="ko">
@@ -432,7 +526,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; display: inline-block; }
     .dot.paused { background: #facc15; }
     .container { max-width: 1200px; margin: 20px auto; padding: 0 20px; }
-    .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 20px; }
+    .cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 20px; }
     .card { background: #fff; padding: 16px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
     .card h3 { margin: 0 0 8px; font-size: 13px; color: #666; }
     .card .val { font-size: 24px; font-weight: bold; }
@@ -443,6 +537,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #eee; }
     th { background: #fafafa; color: #555; }
     .badge { padding: 2px 8px; border-radius: 12px; font-size: 12px; background: #e6f4ea; color: #137333; }
+    .badge-consumer { padding: 2px 8px; border-radius: 12px; font-size: 12px; background: #e8f0fe; color: #1967d2; font-weight: 600; }
+    .badge-consumer.zero { background: #f1f3f4; color: #5f6368; font-weight: normal; }
     button { cursor: pointer; border: none; border-radius: 4px; padding: 6px 10px; font-size: 12px; }
     .btn-primary { background: #ff6600; color: #fff; }
     .btn-secondary { background: #e0e0e0; color: #333; }
@@ -469,6 +565,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     <div class="cards">
       <div class="card"><h3>Queues</h3><div class="val" id="stat-queues">0</div></div>
       <div class="card"><h3>Exchanges</h3><div class="val" id="stat-exchanges">0</div></div>
+      <div class="card"><h3>Active Consumers</h3><div class="val" id="stat-consumers">0</div></div>
       <div class="card"><h3>Ready Messages</h3><div class="val" id="stat-ready">0</div></div>
       <div class="card"><h3>Published / Consumed</h3><div class="val" id="stat-flow">0 / 0</div></div>
     </div>
@@ -515,7 +612,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       </div>
       <table>
         <thead>
-          <tr><th>Name</th><th>State</th><th>Ready</th><th>Total</th><th>Actions</th></tr>
+          <tr><th>Name</th><th>State</th><th>Consumers</th><th>Ready</th><th>Total</th><th>Actions</th></tr>
         </thead>
         <tbody id="queue-tbody"></tbody>
       </table>
@@ -555,15 +652,16 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     async function refreshAll() {
       try {
         const [ov, qs, exs, bds] = await Promise.all([
-          fetch('/api/overview').then(r => r.json()),
-          fetch('/api/queues').then(r => r.json()),
-          fetch('/api/exchanges').then(r => r.json()),
-          fetch('/api/bindings').then(r => r.json()),
+          fetch('/api/overview', { cache: 'no-store' }).then(r => r.json()),
+          fetch('/api/queues', { cache: 'no-store' }).then(r => r.json()),
+          fetch('/api/exchanges', { cache: 'no-store' }).then(r => r.json()),
+          fetch('/api/bindings', { cache: 'no-store' }).then(r => r.json()),
         ]);
 
         document.getElementById('cluster-info').innerText = `${ov.cluster_name} | ${ov.version}`;
         document.getElementById('stat-queues').innerText = ov.object_totals.queues;
         document.getElementById('stat-exchanges').innerText = ov.object_totals.exchanges;
+        document.getElementById('stat-consumers').innerText = ov.object_totals.consumers ?? 0;
         document.getElementById('stat-ready').innerText = ov.queue_totals.messages_ready;
         document.getElementById('stat-flow').innerText = `${ov.message_stats.published} / ${ov.message_stats.consumed}`;
 
@@ -571,6 +669,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
           <tr>
             <td><strong>${q.name}</strong></td>
             <td><span class="badge">${q.state}</span></td>
+            <td><span class="badge-consumer ${q.consumers === 0 ? 'zero' : ''}">${q.consumers}</span></td>
             <td>${q.messages_ready}</td>
             <td>${q.messages}</td>
             <td>
@@ -686,7 +785,10 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     }
 
     async function getMsgs(q, requeue) {
-      const res = await fetch(`/api/queues/${q}/get?count=5&requeue=${requeue}`, { method: 'POST' });
+      const res = await fetch(`/api/queues/${q}/get?count=5&requeue=${requeue}`, {
+        method: 'POST',
+        headers: { 'X-Dashboard-UI': '1' }
+      });
       const data = await res.json();
       document.getElementById('preview-panel').style.display = 'block';
       document.getElementById('preview-title').innerText = `[${q}] ${requeue ? '메시지 미리보기 (큐 유지)' : '메시지 소비 완료 (큐에서 제거)'}`;
@@ -718,4 +820,4 @@ def serve_ui():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main-v3:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main-v3-consumers:app", host="0.0.0.0", port=8000, reload=True)
