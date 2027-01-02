@@ -1,39 +1,48 @@
+import errno
+import fcntl
 import os
+import socket
+import subprocess
+import sys
+import threading
 import time
 import uuid
-from multiprocessing import Manager
+from multiprocessing.managers import BaseManager
 from typing import Dict, List
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Standalone Python RabbitMQ Server (Shared In-Memory)")
+app = FastAPI(title="Standalone Python RabbitMQ Server (Single Broker Process)")
+
+BROKER_SOCK_HOST = "127.0.0.1"
+BROKER_SOCK_PORT = int(os.getenv("RMQ_BROKER_PORT", "18765"))
+BROKER_AUTHKEY = b"python-rmq-shared-broker-key"
+BROKER_LOCK_FILE = os.getenv("RMQ_BROKER_LOCK", "./python_rmq_broker.lock")
 
 
 # ==========================================
-# 1. multiprocessing.Manager 기반 멀티 워커 공유 인메모리 브로커
+# 1. 단일 프로세스 인메모리 브로커 엔진 (스레드 안전)
 # ==========================================
-class SharedInMemoryRabbitMQ:
+class InMemoryRabbitMQCore:
     """
-    Gunicorn 멀티 워커(4개 등) 환경에서 디스크 DB 없이
-    순수 RAM(Manager 서버 프로세스)으로 큐와 메시지를 공유하는 브로커
+    단일 브로커 데몬 프로세스 내부에서만 실행되는 순수 인메모리 브로커.
+    Uvicorn/Gunicorn 워커 4개가 동시에 접근해도 동일한 단일 인스턴스를 공유합니다.
     """
 
-    def __init__(self, manager):
-        self.lock = manager.Lock()
-        self.exchanges = manager.dict({
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.exchanges: Dict[str, str] = {
             "": "direct",
             "amq.direct": "direct",
             "amq.topic": "topic",
             "amq.fanout": "fanout",
-        })
-        # queues: {queue_name: manager.list([msg_dict, ...])}
-        self.queues = manager.dict()
-        self.queue_meta = manager.dict()
-        self.bindings = manager.list()
-        self.stats = manager.dict({"published": 0, "consumed": 0})
-        self._manager = manager
+        }
+        self.queues: Dict[str, List[Dict]] = {}
+        self.queue_meta: Dict[str, Dict] = {}
+        self.bindings: List[Dict] = []
+        self.stats: Dict[str, int] = {"published": 0, "consumed": 0}
 
         # 초기 샘플 큐 생성
         self.declare_queue("order.queue")
@@ -42,52 +51,49 @@ class SharedInMemoryRabbitMQ:
     def declare_exchange(self, name: str, ex_type: str = "direct"):
         if ex_type not in ("direct", "topic", "fanout"):
             raise ValueError("지원하지 않는 Exchange 타입입니다 (direct, topic, fanout).")
-        with self.lock:
+        with self._lock:
             self.exchanges[name] = ex_type
 
     def delete_exchange(self, name: str):
         if name in ("", "amq.direct", "amq.topic", "amq.fanout"):
             raise ValueError("기본 Exchange는 삭제할 수 없습니다.")
-        with self.lock:
-            if name in self.exchanges:
-                del self.exchanges[name]
-            kept = [b for b in list(self.bindings) if b["exchange"] != name]
-            self.bindings[:] = kept
+        with self._lock:
+            self.exchanges.pop(name, None)
+            self.bindings = [b for b in self.bindings if b["exchange"] != name]
 
     def declare_queue(self, name: str, durable: bool = True):
-        with self.lock:
+        with self._lock:
             if name not in self.queues:
-                self.queues[name] = self._manager.list()
-                self.queue_meta[name] = self._manager.dict({
+                self.queues[name] = []
+                self.queue_meta[name] = {
                     "durable": durable,
                     "state": "running",
                     "consumers": 0,
-                })
+                }
                 self.bindings.append({"exchange": "", "queue": name, "routing_key": name})
 
     def delete_queue(self, name: str):
-        with self.lock:
+        with self._lock:
             if name not in self.queues:
                 raise KeyError("존재하지 않는 큐입니다.")
             del self.queues[name]
             del self.queue_meta[name]
-            kept = [b for b in list(self.bindings) if b["queue"] != name]
-            self.bindings[:] = kept
+            self.bindings = [b for b in self.bindings if b["queue"] != name]
 
     def purge_queue(self, name: str):
-        with self.lock:
+        with self._lock:
             if name not in self.queues:
                 raise KeyError("존재하지 않는 큐입니다.")
-            self.queues[name][:] = []
+            self.queues[name].clear()
 
     def bind_queue(self, exchange: str, queue: str, routing_key: str):
-        with self.lock:
+        with self._lock:
             if exchange not in self.exchanges:
                 raise KeyError("존재하지 않는 Exchange입니다.")
             if queue not in self.queues:
                 raise KeyError("존재하지 않는 큐입니다.")
             binding = {"exchange": exchange, "queue": queue, "routing_key": routing_key}
-            if binding not in list(self.bindings):
+            if binding not in self.bindings:
                 self.bindings.append(binding)
 
     def _match_topic(self, pattern: str, routing_key: str) -> bool:
@@ -108,14 +114,14 @@ class SharedInMemoryRabbitMQ:
         return match(0, 0)
 
     def publish(self, exchange: str, routing_key: str, payload: str) -> int:
-        with self.lock:
+        with self._lock:
             if exchange not in self.exchanges:
                 raise KeyError(f"Exchange '{exchange}'가 존재하지 않습니다.")
 
             ex_type = self.exchanges[exchange]
             target_queues = set()
 
-            for b in list(self.bindings):
+            for b in self.bindings:
                 if b["exchange"] != exchange:
                     continue
                 if ex_type == "fanout":
@@ -135,26 +141,24 @@ class SharedInMemoryRabbitMQ:
             for q_name in target_queues:
                 self.queues[q_name].append(msg)
 
-            self.stats["published"] = self.stats.get("published", 0) + 1
+            self.stats["published"] += 1
             return len(target_queues)
 
     def get_messages(self, queue: str, count: int = 5, requeue: bool = True) -> List[Dict]:
-        with self.lock:
+        with self._lock:
             if queue not in self.queues:
                 raise KeyError("존재하지 않는 큐입니다.")
             q_list = self.queues[queue]
             items = list(q_list[:count])
             if not requeue and items:
                 del q_list[:len(items)]
-                self.stats["consumed"] = self.stats.get("consumed", 0) + len(items)
+                self.stats["consumed"] += len(items)
             return items
 
     def get_overview(self) -> Dict:
-        with self.lock:
+        with self._lock:
             total_ready = sum(len(q) for q in self.queues.values())
             return {
-                "cluster_name": f"python-shared-ram-rmq (Worker PID:{os.getpid()})",
-                "version": "Python-RMQ-Server 2.1 (Shared In-Memory)",
                 "object_totals": {
                     "queues": len(self.queues),
                     "exchanges": len(self.exchanges),
@@ -169,29 +173,29 @@ class SharedInMemoryRabbitMQ:
             }
 
     def list_exchanges(self) -> List[Dict]:
-        with self.lock:
+        with self._lock:
             return [
                 {"name": k or "(AMQP default)", "raw_name": k, "type": v}
-                for k, v in dict(self.exchanges).items()
+                for k, v in self.exchanges.items()
             ]
 
     def list_bindings(self) -> List[Dict]:
-        with self.lock:
+        with self._lock:
             return [
                 {
                     "exchange": b["exchange"] or "(AMQP default)",
                     "queue": b["queue"],
                     "routing_key": b["routing_key"],
                 }
-                for b in list(self.bindings)
+                for b in self.bindings
             ]
 
     def list_queues(self) -> List[Dict]:
-        with self.lock:
+        with self._lock:
             result = []
-            for name, q in dict(self.queues).items():
-                meta = dict(self.queue_meta[name])
-                q_len = len(q)
+            for name, q_list in self.queues.items():
+                meta = self.queue_meta[name]
+                q_len = len(q_list)
                 result.append({
                     "name": name,
                     "state": meta["state"],
@@ -204,13 +208,129 @@ class SharedInMemoryRabbitMQ:
             return result
 
 
-# Gunicorn 마스터 프로세스(또는 --preload)에서 1회 생성되어 모든 워커가 공유
-_manager = Manager()
-broker = SharedInMemoryRabbitMQ(_manager)
+# ==========================================
+# 2. OS 파일 락 기반 단일 브로커 데몬 기동 (Address already in use 원천 차단)
+# ==========================================
+class BrokerManager(BaseManager):
+    pass
+
+
+_singleton_core = None
+
+
+def _provide_broker():
+    global _singleton_core
+    if _singleton_core is None:
+        _singleton_core = InMemoryRabbitMQCore()
+    return _singleton_core
+
+
+BrokerManager.register("get_broker", callable=_provide_broker)
+
+
+def _is_port_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.2)
+        return s.connect_ex((host, port)) == 0
+
+
+def _serve_broker_daemon():
+    """
+    독립 서브프로세스(--broker-daemon)로 실행되어 단일 인메모리 브로커 서버를 운영합니다.
+    """
+    try:
+        server_mgr = BrokerManager(address=(BROKER_SOCK_HOST, BROKER_SOCK_PORT), authkey=BROKER_AUTHKEY)
+        server = server_mgr.get_server()
+        server.serve_forever()
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            sys.exit(0)
+        raise
+
+
+class LazySharedBrokerProxy:
+    """
+    OS 레벨 파일 락(fcntl.flock)을 사용하여 4개 워커 중 정확히 단 1개만
+    브로커 데몬 프로세스를 띄우도록 직렬화합니다.
+    나머지 3개 워커는 bind()를 아예 시도하지 않으므로 Errno 48이 발생하지 않습니다.
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+        self._thread_lock = threading.Lock()
+
+    def _connect_client(self):
+        mgr = BrokerManager(address=(BROKER_SOCK_HOST, BROKER_SOCK_PORT), authkey=BROKER_AUTHKEY)
+        mgr.connect()
+        return mgr.get_broker()
+
+    def _ensure_broker_started_with_flock(self):
+        # 락 파일 없이 이미 포트가 열려 있으면 즉시 통과
+        if _is_port_open(BROKER_SOCK_HOST, BROKER_SOCK_PORT):
+            return
+
+        os.makedirs(os.path.dirname(BROKER_LOCK_FILE) or "/tmp", exist_ok=True)
+        with open(BROKER_LOCK_FILE, "w") as lock_fp:
+            # 프로세스 간 배타적 잠금 획득 (4개 워커가 순차 진입)
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                # 락 획득 후 다시 확인: 앞선 워커가 이미 띄웠으면 기동 생략
+                if _is_port_open(BROKER_SOCK_HOST, BROKER_SOCK_PORT):
+                    return
+
+                # multiprocessing.Process 대신 깨끗한 독립 Python 프로세스로 데몬 기동
+                subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__), "--broker-daemon"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+                # 포트가 열릴 때까지 락을 유지한 채 대기
+                for _ in range(100):
+                    if _is_port_open(BROKER_SOCK_HOST, BROKER_SOCK_PORT):
+                        return
+                    time.sleep(0.05)
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+    def _get_client(self):
+        client = getattr(self._local, "broker", None)
+        if client is not None:
+            return client
+
+        with self._thread_lock:
+            client = getattr(self._local, "broker", None)
+            if client is not None:
+                return client
+
+            self._ensure_broker_started_with_flock()
+
+            for _ in range(40):
+                try:
+                    client = self._connect_client()
+                    self._local.broker = client
+                    return client
+                except Exception:
+                    time.sleep(0.05)
+
+            raise RuntimeError(f"공유 브로커 서버({BROKER_SOCK_HOST}:{BROKER_SOCK_PORT}) 연결에 실패했습니다.")
+
+    def __getattr__(self, name):
+        def method(*args, **kwargs):
+            try:
+                return getattr(self._get_client(), name)(*args, **kwargs)
+            except (EOFError, BrokenPipeError, ConnectionResetError):
+                self._local.broker = None
+                return getattr(self._get_client(), name)(*args, **kwargs)
+        return method
+
+
+broker = LazySharedBrokerProxy()
 
 
 # ==========================================
-# 2. FastAPI 엔드포인트
+# 3. FastAPI 엔드포인트
 # ==========================================
 class ExchangeCreateReq(BaseModel):
     name: str
@@ -236,7 +356,10 @@ class PublishReq(BaseModel):
 
 @app.get("/api/overview")
 def get_overview():
-    return broker.get_overview()
+    data = broker.get_overview()
+    data["cluster_name"] = f"python-ram-rmq (Worker PID:{os.getpid()} -> Broker:{BROKER_SOCK_PORT})"
+    data["version"] = "Python-RMQ-Server 3.4 (Flock Single-Daemon)"
+    return data
 
 
 @app.get("/api/exchanges")
@@ -314,7 +437,7 @@ def get_messages(queue_name: str, count: int = 5, requeue: bool = True):
 
 
 # ==========================================
-# 3. 내장 웹 대시보드 UI (5초 자동 갱신)
+# 4. 내장 웹 대시보드 UI (5초 자동 갱신)
 # ==========================================
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="ko">
@@ -352,7 +475,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 </head>
 <body>
   <header>
-    <h1>Standalone Python RabbitMQ Server (Shared In-Memory)</h1>
+    <h1>Standalone Python RabbitMQ Server (Single-Master RAM)</h1>
     <div class="header-right">
       <span id="cluster-info">서버 가동 중...</span>
       <div class="refresh-badge">
@@ -449,14 +572,22 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     const REFRESH_INTERVAL_SEC = 5;
     let countdown = REFRESH_INTERVAL_SEC;
     let autoRefreshEnabled = true;
+    let isFetching = false;
+
+    async function fetchNoCache(url) {
+      const res = await fetch(url, { cache: 'no-store' });
+      return res.json();
+    }
 
     async function refreshAll() {
+      if (isFetching) return;
+      isFetching = true;
       try {
         const [ov, qs, exs, bds] = await Promise.all([
-          fetch('/api/overview').then(r => r.json()),
-          fetch('/api/queues').then(r => r.json()),
-          fetch('/api/exchanges').then(r => r.json()),
-          fetch('/api/bindings').then(r => r.json()),
+          fetchNoCache('/api/overview'),
+          fetchNoCache('/api/queues'),
+          fetchNoCache('/api/exchanges'),
+          fetchNoCache('/api/bindings'),
         ]);
 
         document.getElementById('cluster-info').innerText = `${ov.cluster_name} | ${ov.version}`;
@@ -492,6 +623,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         document.getElementById('last-updated').innerText = `(최근 갱신: ${now})`;
       } catch (err) {
         console.error('갱신 오류:', err);
+      } finally {
+        isFetching = false;
       }
     }
 
@@ -615,5 +748,8 @@ def serve_ui():
 
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main-v4:app", host="0.0.0.0", port=8000, reload=True)
+    if "--broker-daemon" in sys.argv:
+        _serve_broker_daemon()
+    else:
+        import uvicorn
+        uvicorn.run("main-v10:app", host="0.0.0.0", port=8000, workers=4)
